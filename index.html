@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Quarantine Fitness</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Quarantine Fitness">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#11131c">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <main id="screen"></main>
+  <nav id="tabs">
+    <button data-tab="workout" class="on"><span class="ti">♥</span>Workout</button>
+    <button data-tab="history"><span class="ti">◷</span>History</button>
+    <button data-tab="library"><span class="ti">☰</span>Exercises</button>
+  </nav>
+</div>
+<div id="sheet" class="hidden"></div>
+<div id="toast" class="hidden"></div>
+<input type="file" id="restoreFile" class="hidden">
+<script src="library.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

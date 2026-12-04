@@ -1,0 +1,726 @@
+// Quarantine Fitness web app
+// Everything is saved on this phone (localStorage). Use Backup to keep a copy.
+
+const REST_SECONDS = 45;
+const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const FULL_DAY = { Mon: 'MONDAY', Tue: 'TUESDAY', Wed: 'WEDNESDAY', Thu: 'THURSDAY', Fri: 'FRIDAY', Sat: 'SATURDAY', Sun: 'SUNDAY' };
+
+// ---------- Saved data ----------
+
+const store = {
+  get(key, fallback) {
+    try { const v = localStorage.getItem('qf.' + key); return v === null ? fallback : JSON.parse(v); }
+    catch { return fallback; }
+  },
+  set(key, value) { localStorage.setItem('qf.' + key, JSON.stringify(value)); }
+};
+
+const state = {
+  tab: 'workout',
+  view: null,            // the screen inside a tab, like an exercise or a muscle group
+  dayIndex: todayIndex(),
+  logs: store.get('logs', {}),          // { "week|Mon|Exercise": [{weight, reps, date, group}] }
+  planLink: store.get('planLink', DEFAULT_PLAN_LINK),
+  plan: { label: '', days: [] },
+  status: 'No plan loaded yet',
+  loading: false,
+  history: store.get('history', null),   // { weeks: [...], appleHealthMonthly: {...} }
+  libSearch: '',
+  lookSearch: ''
+};
+
+function saveLogs() { store.set('logs', state.logs); }
+function setsFor(key) { return state.logs[key] || []; }
+function logKey(label, day, ex) { return `${label}|${day.short}|${ex.name}`; }
+
+function todayIndex() {
+  const i = new Date().getDay() - 1;   // Monday is 0, Friday is 4
+  return i >= 0 && i <= 4 ? i : 0;
+}
+
+// ---------- Small helpers ----------
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const commas = n => Math.round(n).toLocaleString('en-US');
+function compact(v) {
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
+  if (v >= 1e3) return Math.round(v / 1e3) + 'K';
+  return String(Math.round(v));
+}
+function shortDate(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return m ? `${MONTHS[m - 1]} ${d}` : iso;
+}
+const summary = s => `${s.weight || '?'} × ${s.reps || '?'}`;
+
+let toastTimer;
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), 2600);
+}
+
+// ---------- Weekly plan from the Current Week sheet ----------
+
+function parseCSV(text) {
+  const rows = []; let row = []; let cell = ''; let q = false;
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+      else cell += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(cell); cell = ''; }
+    else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (c !== '\r') cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+function parsePlan(csv) {
+  const dayNames = { MONDAY: 'Mon', TUESDAY: 'Tue', WEDNESDAY: 'Wed', THURSDAY: 'Thu', FRIDAY: 'Fri', SATURDAY: 'Sat', SUNDAY: 'Sun' };
+  let label = ''; const days = []; let cur = null;
+  const finish = () => { if (cur) days.push(cur); cur = null; };
+  for (const row of parseCSV(csv)) {
+    const first = (row[0] || '').trim();
+    if (!first) continue;
+    const upper = first.toUpperCase();
+    if (upper.startsWith('WORKOUT PLAN')) {
+      const parts = first.split('"');
+      if (parts.length >= 3) label = parts[1];
+      continue;
+    }
+    const key = Object.keys(dayNames).find(k => upper.startsWith(k));
+    if (key) {
+      finish();
+      let rest = first.slice(key.length).replace(/^[\s:—-]+|[\s:—-]+$/g, '');
+      let title;
+      if (rest.includes(' — ')) title = rest.split(' — ')[0];
+      else { const p = rest.split(', '); if (p.length >= 3) p.splice(-2); title = p.join(', '); }
+      cur = { short: dayNames[key], title, exercises: [], cardio: '' };
+      continue;
+    }
+    if (upper.startsWith('CARDIO FINISHER')) {
+      if (cur) cur.cardio = first.split(':').slice(1).join(':').trim();
+      continue;
+    }
+    if (upper === 'EXERCISE' || !cur) continue;
+    const sets = parseInt((row[1] || '').trim(), 10);
+    if (row.length < 4 || isNaN(sets)) continue;
+    cur.exercises.push({
+      name: first.replace(/⚡/g, '').trim(),
+      sets, reps: row[2], equipment: row[3], group: (row[4] || '').trim(),
+      safe: first.includes('⚡')
+    });
+  }
+  finish();
+  return days.length ? { label: label || 'Current Week', days } : null;
+}
+
+function loadSavedPlan() {
+  const csv = store.get('planCSV', '');
+  const p = csv && parsePlan(csv);
+  if (p) { state.plan = p; state.status = 'Showing the last plan you loaded'; }
+}
+
+async function refreshPlan() {
+  if (!state.planLink) { state.status = 'No plan link yet. Tap Settings to add it.'; render(); return; }
+  state.loading = true; render();
+  try {
+    const res = await fetch(state.planLink, { cache: 'no-store' });
+    const text = await res.text();
+    const p = parsePlan(text);
+    if (p) {
+      state.plan = p;
+      store.set('planCSV', text);
+      const now = new Date();
+      state.status = 'Updated ' + now.toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+    } else {
+      state.status = 'The link did not give a workout plan. Check that it ends in output=csv.';
+    }
+  } catch {
+    state.status = state.plan.days.length ? 'Could not reach the sheet. Showing the last plan.' : 'Could not reach the sheet. Check your internet.';
+  }
+  state.loading = false; render();
+}
+
+function exportText() {
+  const { label, days } = state.plan;
+  const lines = [`Quarantine Fitness results: ${label}`, 'Format: weight x reps for each set', ''];
+  for (const day of days) {
+    const dl = [];
+    for (const e of day.exercises) {
+      const sets = setsFor(logKey(label, day, e));
+      if (!sets.length) continue;
+      dl.push(`${e.name}: ${sets.map(s => `${s.weight || '?'}x${s.reps || '?'}`).join(', ')}`);
+    }
+    if (dl.length) lines.push(`${FULL_DAY[day.short] || day.short}: ${day.title}`, ...dl, '');
+  }
+  if (lines.length <= 3) lines.push('No sets logged yet this week.');
+  return lines.join('\n');
+}
+
+async function copyText(text, okMsg) {
+  try { await navigator.clipboard.writeText(text); toast(okMsg); }
+  catch {
+    openSheet(`<div class="bar"><span></span><span class="title">Copy this</span><button class="link" data-act="closeSheet">Done</button></div>
+      <p class="foot">Press and hold in the box, tap Select All, then Copy.</p>
+      <textarea class="linkbox" style="min-height:300px" readonly>${esc(text)}</textarea>`);
+  }
+}
+
+// ---------- Backup and restore ----------
+
+function backupData() {
+  return {
+    app: 'Quarantine Fitness', backupVersion: 1, saved: new Date().toISOString(),
+    logs: state.logs, planLink: state.planLink, planCSV: store.get('planCSV', ''), history: state.history
+  };
+}
+
+async function doBackup() {
+  const d = new Date();
+  const name = `quarantine-fitness-backup-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`;
+  const blob = new Blob([JSON.stringify(backupData())], { type: 'application/json' });
+  const file = new File([blob], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function doRestore(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    let data;
+    try { data = JSON.parse(reader.result); } catch { toast('That file is not a Quarantine Fitness backup.'); return; }
+    if (data && data.app === 'Quarantine Fitness') {
+      if (!confirm('Load this backup? Sets already on this phone are kept, and sets in the backup are added.')) return;
+      state.logs = Object.assign({}, state.logs, data.logs || {}); saveLogs();
+      if (data.planLink) { state.planLink = data.planLink; store.set('planLink', data.planLink); }
+      if (data.planCSV) { store.set('planCSV', data.planCSV); loadSavedPlan(); }
+      if (data.history) { state.history = data.history; store.set('history', data.history); }
+      toast('Backup restored');
+    } else if (data && Array.isArray(data.weeks)) {
+      // A plain workout history file
+      state.history = data; store.set('history', data);
+      toast(`History loaded: ${data.weeks.length} weeks`);
+    } else { toast('That file is not a Quarantine Fitness backup.'); return; }
+    closeSheet(); render();
+  };
+  reader.readAsText(file);
+}
+
+// ---------- History numbers ----------
+
+function mainGroup(g) {
+  return ({ Tricep: 'Triceps', Bicep: 'Biceps', 'Rear Delt': 'Shoulders', Traps: 'Shoulders',
+    Glutes: 'Legs', Hamstrings: 'Legs', Calves: 'Legs', Conditioning: 'Full Body' })[g] || g || 'Other';
+}
+
+const GROUP_COLORS = {
+  Chest: '#00b5ad', Back: '#8c45f2', Biceps: '#f24099', Triceps: '#338cff', Shoulders: '#ff9e1a',
+  Legs: '#4ccc59', Core: '#facc26', 'Full Body': '#66d9f2', Cardio: '#ec2a4a'
+};
+const groupColor = n => GROUP_COLORS[n] || '#b373f2';
+
+// Sets logged in this app for weeks that are not in the history file yet
+function appOnlySets() {
+  const known = new Set((state.history?.weeks || []).map(w => w.label));
+  const out = [];
+  for (const [key, sets] of Object.entries(state.logs)) {
+    const [label] = key.split('|');
+    if (known.has(label)) continue;
+    for (const s of sets) out.push(s);
+  }
+  return out;
+}
+
+function historyStats() {
+  const h = state.history || { weeks: [] };
+  const weight = {}, reps = {}, month = {};
+  let yW = 0, yR = 0, yWk = 0;
+  for (const w of h.weeks) {
+    const sm = w.summary || {};
+    yW += sm.volume || 0; yR += sm.reps || 0; yWk += sm.workouts || 0;
+    if (!w.days || !w.days.length) {
+      const m = parseInt(w.monday.slice(5, 7), 10);
+      month[m] = (month[m] || 0) + (sm.volume || 0);
+      continue;
+    }
+    for (const d of w.days) {
+      const m = parseInt(d.date.slice(5, 7), 10);
+      for (const e of d.exercises) {
+        const g = mainGroup(e.group);
+        for (const s of e.sets) {
+          const r = parseInt(s.reps, 10);
+          if (isNaN(r) || String(r) !== String(s.reps).trim()) continue;
+          const lb = (parseFloat(s.weight) || 0) * r;
+          reps[g] = (reps[g] || 0) + r;
+          weight[g] = (weight[g] || 0) + lb;
+          month[m] = (month[m] || 0) + lb;
+        }
+      }
+    }
+  }
+  // Add sets logged in this app
+  const appSets = appOnlySets();
+  const appDays = new Set();
+  for (const s of appSets) {
+    const r = parseInt(s.reps, 10);
+    if (isNaN(r)) continue;
+    const lb = (parseFloat(s.weight) || 0) * r;
+    const g = mainGroup(s.group);
+    reps[g] = (reps[g] || 0) + r; weight[g] = (weight[g] || 0) + lb;
+    const dt = new Date(s.date);
+    if (dt.getFullYear() === 2026 || !h.weeks.length) month[dt.getMonth() + 1] = (month[dt.getMonth() + 1] || 0) + lb;
+    yW += lb; yR += r; appDays.add(dt.toDateString());
+  }
+  yWk += appDays.size;
+
+  const groups = Object.keys(weight).map(n => ({ name: n, weight: weight[n], reps: reps[n] })).sort((a, b) => b.weight - a.weight);
+  const health = h.appleHealthMonthly?.months || [];
+  const lastMonth = Math.max(12, ...Object.keys(month).map(Number));
+  const months = [];
+  for (let m = 1; m <= Math.min(lastMonth, 12); m++) {
+    const hm = health.find(x => x.month === m);
+    months.push({ m, label: MONTHS[m - 1] + (m === 12 && hm && hm.totalKcal < 40000 ? '*' : ''), weight: month[m] || 0, cals: hm ? hm.totalKcal : 0 });
+  }
+  const yCal = health.reduce((a, x) => a + (x.totalKcal || 0), 0);
+  return { groups, months, yW, yR, yWk, yCal };
+}
+
+// ---------- Rest timer, sound and screen awake ----------
+
+let restEnd = null, restTimer = null, audioCtx = null, wakeLock = null;
+
+function unlockAudio() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch { }
+}
+function beep() {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  [0, 0.22, 0.44].forEach((d, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = i === 2 ? 1320 : 880; o.type = 'sine';
+    g.gain.setValueAtTime(0.0001, t + d); g.gain.exponentialRampToValueAtTime(0.5, t + d + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.18);
+    o.connect(g).connect(audioCtx.destination); o.start(t + d); o.stop(t + d + 0.2);
+  });
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+}
+async function keepAwake(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch { }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.view?.type === 'exercise') keepAwake(true);
+});
+
+function startRest() {
+  restEnd = Date.now() + REST_SECONDS * 1000;
+  clearInterval(restTimer);
+  restTimer = setInterval(tickRest, 250);
+}
+function tickRest() {
+  if (!restEnd) return;
+  const left = Math.ceil((restEnd - Date.now()) / 1000);
+  if (left <= 0) { endRest(true); return; }
+  const n = document.getElementById('restNum'), m = document.getElementById('restMeter');
+  if (n) n.textContent = left;
+  if (m) m.style.width = (left / REST_SECONDS * 100) + '%';
+}
+function endRest(alert) {
+  restEnd = null; clearInterval(restTimer);
+  if (alert) beep();
+  if (state.view?.type === 'exercise') render();
+}
+
+// ---------- Number pad ----------
+
+const pad = { weight: '', reps: '', active: 'weight', fresh: true };
+
+function padHTML() {
+  const box = (f, title) => `<button class="box ${pad.active === f ? 'sel' : ''}" data-act="padSel" data-f="${f}">
+      <div class="lab">${title}</div><div class="val ${pad[f] ? '' : 'empty'}">${esc(pad[f] || '0')}</div></button>`;
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'];
+  return `<div class="entry">${box('weight', 'Weight')}${box('reps', 'Reps')}</div>
+    <div class="pad">${keys.map(k => `<button data-act="key" data-k="${k}">${k}</button>`).join('')}</div>`;
+}
+function pressKey(k) {
+  let t = pad[pad.active];
+  if (k === '⌫') { t = pad.fresh ? '' : t.slice(0, -1); }
+  else {
+    if (pad.fresh) t = '';
+    if (k === '.' && (t.includes('.') || pad.active === 'reps')) return;
+    if (t.length >= 6) return;
+    t += k;
+  }
+  pad.fresh = false;
+  pad[pad.active] = t;
+  updatePad();
+}
+function updatePad() {
+  document.querySelectorAll('.box').forEach(b => {
+    const f = b.dataset.f;
+    b.classList.toggle('sel', pad.active === f);
+    const v = b.querySelector('.val');
+    v.textContent = pad[f] || '0';
+    v.classList.toggle('empty', !pad[f]);
+  });
+}
+function prefill(key) {
+  const s = setsFor(key), last = s[s.length - 1];
+  pad.weight = last ? last.weight : ''; pad.reps = last ? last.reps : '';
+  pad.active = 'weight'; pad.fresh = true;
+}
+
+// ---------- Screens ----------
+
+function currentDay() {
+  const days = state.plan.days;
+  return days[Math.min(state.dayIndex, days.length - 1)];
+}
+
+function workoutScreen() {
+  const { label, days } = state.plan;
+  let html = `<div class="bar"><button class="link" data-act="settings">Settings</button>
+    <span class="title">Workout</span><button class="link red" data-act="resetDay">Reset Day</button></div>
+    <div class="hero"><img src="logo.png" alt=""><div><div class="name">Quarantine Fitness</div>
+    <div class="sub">${esc(label || 'No week loaded')}</div>
+    <div class="status">${state.loading ? 'Loading your plan…' : esc(state.status)}</div></div></div>`;
+  if (!days.length) {
+    return html + `<div class="group"><div class="row"><div class="grow">Your weekly plan has not loaded yet. Check your internet, then tap Load Plan.</div></div>
+      <button class="row btnrow" data-act="reload">Load Plan</button></div>`;
+  }
+  const day = currentDay();
+  html += `<div class="seg">${days.map((d, i) => `<button class="${i === Math.min(state.dayIndex, days.length - 1) ? 'on' : ''}" data-act="day" data-i="${i}">${d.short}</button>`).join('')}</div>`;
+  html += `<div class="sec">${esc(day.title)}</div><div class="group">`;
+  day.exercises.forEach((e, i) => {
+    const sets = setsFor(logKey(label, day, e));
+    const right = sets.length >= e.sets ? '<span class="check">✓</span>' : sets.length ? `<span class="count">${sets.length}/${e.sets}</span>` : '';
+    html += `<button class="row" data-act="openEx" data-i="${i}"><div class="grow">
+      <div class="h">${esc(e.name)}${e.safe ? ' ⚡' : ''}</div>
+      <div class="s">${e.sets} sets, ${esc(e.reps)}, ${esc(e.equipment)}</div>
+      ${sets.length ? `<div class="logged">${sets.map(summary).join(',  ')}</div>` : ''}
+      </div>${right}<span class="chev">›</span></button>`;
+  });
+  html += `</div>`;
+  if (day.cardio) html += `<div class="sec">Cardio finisher</div><div class="group"><div class="row">${esc(day.cardio)}</div></div>`;
+  html += `<div class="sec">This week</div><div class="group">
+    <button class="row btnrow" data-act="export">⇪ Export Week</button>
+    <button class="row btnrow" data-act="reload">↻ Reload Plan</button></div>
+    <p class="foot">Export Week copies this week's logged sets. Paste them to Claude and they go into your workout sheet.</p>`;
+  return html;
+}
+
+function exerciseScreen() {
+  const { dayIdx, exIdx } = state.view;
+  const day = state.plan.days[dayIdx];
+  const e = day && day.exercises[exIdx];
+  if (!e) { state.view = null; return workoutScreen(); }
+  const key = logKey(state.plan.label, day, e);
+  const logged = setsFor(key);
+  let html = `<div class="bar"><button class="link" data-act="back">‹ ${esc(day.short)}</button><span class="title"></span><span style="width:50px"></span></div>
+    <div class="ex-title">${esc(e.name)}${e.safe ? ' ⚡' : ''}</div>
+    <div class="ex-target">Target: ${esc(e.reps)}  |  ${esc(e.equipment)}</div>`;
+  if (restEnd) {
+    const left = Math.max(0, Math.ceil((restEnd - Date.now()) / 1000));
+    html += `<div class="rest"><div class="lab">Rest</div><div class="num" id="restNum">${left}</div>
+      <div class="meter"><div id="restMeter" style="width:${left / REST_SECONDS * 100}%"></div></div>
+      <button class="plain" data-act="skipRest">Skip Rest</button></div>`;
+  } else if (logged.length >= e.sets) {
+    html += `<div class="done"><div class="ok">✓</div><div style="font-size:22px;margin-bottom:14px">All sets done</div>
+      <button class="plain" data-act="redo">Redo This Exercise</button></div>`;
+  } else {
+    html += `<div class="setno">Set ${logged.length + 1} of ${e.sets}</div>${padHTML()}
+      <button class="big" data-act="finishSet">Finish Set</button>`;
+  }
+  if (logged.length) {
+    html += `<div class="loglist"><div class="h">Logged (tap a set to change it)</div>
+      ${logged.map((s, i) => `<button class="logrow" data-act="editSet" data-i="${i}"><span class="n">Set ${i + 1}</span>
+      <span>${summary(s)}<span class="pen">✎</span></span></button>`).join('')}
+      <button class="undo" data-act="undo">Undo Last Set</button></div>`;
+  }
+  return html;
+}
+
+function historyScreen() {
+  if (state.view?.type === 'lookup') return lookupScreen();
+  if (state.view?.type === 'applog') return appLogScreen();
+  const st = historyStats();
+  let html = `<h1>History</h1>`;
+  if (!state.history) {
+    html += `<div class="group"><div class="row"><div class="grow">Your 2026 workout history is not on this phone yet. Tap Restore and pick the backup file Claude gave you.</div></div>
+      <button class="row btnrow" data-act="restore">Restore from File</button></div>`;
+  }
+  html += `<div class="sec">2026 so far</div><div class="tiles">
+    <div class="tile"><div class="v">${commas(st.yW)}</div><div class="t">Pounds lifted</div></div>
+    <div class="tile"><div class="v">${commas(st.yR)}</div><div class="t">Reps</div></div>
+    <div class="tile"><div class="v">${st.yWk}</div><div class="t">Workouts</div></div>
+    <div class="tile"><div class="v">${compact(st.yCal)}</div><div class="t">Calories</div></div></div>`;
+
+  const hbars = (key) => {
+    const max = Math.max(1, ...st.groups.map(g => g[key]));
+    return st.groups.map(g => `<div class="hbar"><span class="nm">${esc(g.name)}</span><span class="track">
+      <span class="fill" style="width:${g[key] / max * 78}%;background:${groupColor(g.name)}"></span>
+      <span class="amt">${compact(g[key])}</span></span></div>`).join('');
+  };
+  html += `<div class="sec">By muscle group</div>
+    <div class="chart"><div class="ct">Pounds lifted</div>${hbars('weight') || '<div class="empty-note">No data yet</div>'}</div>
+    <div class="chart"><div class="ct">Reps</div>${hbars('reps') || '<div class="empty-note">No data yet</div>'}</div>
+    <p class="foot">From your logged sets, Jun 8 onward, plus sets logged in this app. May 18 to Jun 7 only has weekly totals, so it is in the year totals but not here.</p>`;
+
+  const vbars = (key, cls, emptyText) => {
+    const max = Math.max(1, ...st.months.map(m => m[key]));
+    return `<div class="vbars">${st.months.map(m => `<div class="vbar"><span class="amt">${m[key] > 0 ? compact(m[key]) : emptyText}</span>
+      <span class="fill ${cls}" style="height:${m[key] / max * 82}%"></span><span class="ml">${m.label}</span></div>`).join('')}</div>`;
+  };
+  html += `<div class="sec">By month</div>
+    <div class="chart"><div class="ct">Pounds lifted</div>${vbars('weight', 'pounds', 'none')}</div>
+    <div class="chart"><div class="ct">Calories burned</div>${vbars('cals', 'cals', '')}</div>
+    <p class="foot">Calories are total (active plus resting) from Apple Health. *Dec is Dec 1 to 4 only. Pounds lifted come from your workout sheets, which start May 18, so Jan to Apr show none.</p>`;
+
+  html += `<div class="sec">Look up</div><div class="group">
+    <button class="row" data-act="lookup"><div class="grow">Find an exercise you did</div><span class="chev">›</span></button>
+    ${Object.keys(state.logs).some(k => state.logs[k].length) ? `<button class="row" data-act="applog"><div class="grow">Sets logged in this app</div><span class="chev">›</span></button>` : ''}
+    </div>`;
+  return html;
+}
+
+function lookupScreen() {
+  return `<div class="bar"><button class="link" data-act="back">‹ History</button><span class="title">Find an Exercise</span><span style="width:70px"></span></div>
+    <input class="search" id="lookSearch" type="search" placeholder="Search an exercise" value="${esc(state.lookSearch)}" autocomplete="off" autocorrect="off">
+    <div id="lookResults">${lookupResults()}</div>`;
+}
+function lookupResults() {
+  const q = state.lookSearch.trim().toLowerCase();
+  if (!q) return '<div class="empty-note">Type an exercise name, like bench or curl.</div>';
+  const list = [];
+  for (const w of state.history?.weeks || []) for (const d of w.days || []) for (const e of d.exercises)
+    if (e.name.toLowerCase().includes(q)) list.push({ date: d.date, day: d.day, e, sets: e.sets });
+  // Sets logged in this app
+  for (const [key, sets] of Object.entries(state.logs)) {
+    const [label, day, name] = key.split('|');
+    if (sets.length && name && name.toLowerCase().includes(q) && !(state.history?.weeks || []).some(w => w.label === label))
+      list.unshift({ date: sets[0].date.slice(0, 10), day, e: { name }, sets });
+  }
+  if (!list.length) return `<div class="empty-note">No exercises match "${esc(state.lookSearch)}"</div>`;
+  return `<div class="group">${list.map(m => `<div class="row"><div class="grow">
+    <div style="display:flex;justify-content:space-between;gap:8px"><span class="h">${esc(m.e.name)}</span>
+    <span class="s" style="margin:0;white-space:nowrap">${esc(m.day)} ${shortDate(m.date)}</span></div>
+    <div class="logged">${m.sets.map(summary).join(',  ')}</div></div></div>`).join('')}</div>`;
+}
+
+function appLogScreen() {
+  const groups = {};
+  for (const k of Object.keys(state.logs).filter(k => state.logs[k].length).sort()) {
+    const p = k.split('|'); const t = p.length >= 2 ? `${p[0]}, ${p[1]}` : k;
+    (groups[t] = groups[t] || []).push(k);
+  }
+  let html = `<div class="bar"><button class="link" data-act="back">‹ History</button><span class="title">Logged in App</span><span style="width:70px"></span></div>`;
+  for (const t of Object.keys(groups).sort()) {
+    html += `<div class="sec">${esc(t)}</div><div class="group">${groups[t].map(k => `<div class="row"><div class="grow">
+      <div class="h">${esc(k.split('|').pop())}</div><div class="logged">${setsFor(k).map(summary).join(',  ')}</div></div></div>`).join('')}</div>`;
+  }
+  return html;
+}
+
+const libCount = () => LIBRARY.reduce((a, g) => a + g.categories.reduce((b, c) => b + c.items.length, 0), 0);
+const initials = n => n === 'Full Body' ? 'FB' : n.slice(0, 2);
+
+function libraryScreen() {
+  if (state.view?.type === 'group') {
+    const g = LIBRARY[state.view.i];
+    return `<div class="bar"><button class="link" data-act="back">‹ Exercises</button><span class="title">${esc(g.name)}</span><span style="width:80px"></span></div>
+      ${g.categories.map(c => `<div class="sec">${esc(c.title)}</div><div class="group">${c.items.map(libRow).join('')}</div>`).join('')}`;
+  }
+  return `<h1>Exercises (${libCount()})</h1>
+    <input class="search" id="libSearch" type="search" placeholder="Search exercises" value="${esc(state.libSearch)}" autocomplete="off" autocorrect="off">
+    <div id="libResults">${libraryResults()}</div>`;
+}
+function libRow([name, note]) {
+  return `<div class="row"><div class="grow"><div style="font-size:17px">${esc(name)}</div>${note ? `<div class="s">${esc(note)}</div>` : ''}</div></div>`;
+}
+function libraryResults() {
+  const q = state.libSearch.trim().toLowerCase();
+  if (!q) {
+    return `<div class="group">${LIBRARY.map((g, i) => `<button class="row" data-act="openGroup" data-i="${i}">
+      <span class="gicon" style="background:${groupColor(g.name)}">${initials(g.name)}</span>
+      <div class="grow h">${esc(g.name)}</div><span class="count">${g.categories.reduce((b, c) => b + c.items.length, 0)}</span><span class="chev">›</span></button>`).join('')}</div>`;
+  }
+  let html = '';
+  for (const g of LIBRARY) {
+    const m = g.categories.flatMap(c => c.items).filter(([n]) => n.toLowerCase().includes(q));
+    if (m.length) html += `<div class="sec">${esc(g.name)}</div><div class="group">${m.map(libRow).join('')}</div>`;
+  }
+  return html || `<div class="empty-note">No exercises match "${esc(state.libSearch)}"</div>`;
+}
+
+// ---------- Pop up sheets ----------
+
+function openSheet(html) {
+  const s = document.getElementById('sheet');
+  s.innerHTML = `<div class="panel">${html}</div>`;
+  s.classList.remove('hidden');
+}
+function closeSheet() { document.getElementById('sheet').classList.add('hidden'); }
+
+function settingsSheet() {
+  openSheet(`<div class="bar"><span style="width:50px"></span><span class="title">Settings</span><button class="link" data-act="closeSheet">Done</button></div>
+    <div class="sec">Current Week sheet link</div>
+    <textarea class="linkbox" id="linkBox" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.planLink)}</textarea>
+    <div class="group" style="margin-top:8px">
+      <button class="row btnrow" data-act="pasteLink">Paste from Clipboard</button>
+      <button class="row btnrow" data-act="saveLink"><b>Save and Load Plan</b></button></div>
+    <p class="foot">In Google Sheets: File, Share, Publish to web, choose Comma separated values (.csv), Publish, then copy the link. Already set up for you.</p>
+    <div class="sec">Status</div><div class="group">
+      <div class="row">${esc(state.status)}</div>
+      <div class="row s">Week: ${esc(state.plan.label || 'none')}</div></div>
+    <div class="sec">Backup</div><div class="group">
+      <button class="row btnrow" data-act="backup">Back Up to a File</button>
+      <button class="row btnrow" data-act="restore">Restore from File</button></div>
+    <p class="foot">Your sets and history live only in this app on this phone. Back up now and then, and choose Save to Files. Restore puts a backup (or your history file) back in.</p>`);
+}
+
+function editSetSheet(i) {
+  const { dayIdx, exIdx } = state.view;
+  const day = state.plan.days[dayIdx], e = day.exercises[exIdx];
+  const s = setsFor(logKey(state.plan.label, day, e))[i];
+  pad.weight = s.weight; pad.reps = s.reps; pad.active = 'weight'; pad.fresh = true;
+  state.editing = i;
+  openSheet(`<div class="bar"><button class="link" data-act="cancelEdit">Cancel</button><span class="title">Change Set ${i + 1}</span>
+    <button class="link" data-act="saveEdit"><b>Save</b></button></div><div style="height:14px"></div>${padHTML()}`);
+}
+
+// ---------- Drawing and taps ----------
+
+function render() {
+  const el = document.getElementById('screen');
+  const keepY = window.scrollY;
+  el.innerHTML = state.tab === 'workout' ? (state.view?.type === 'exercise' ? exerciseScreen() : workoutScreen())
+    : state.tab === 'history' ? historyScreen() : libraryScreen();
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === state.tab));
+  document.body.classList.toggle('notabs', state.view?.type === 'exercise');
+  window.scrollTo(0, keepY);
+}
+function go(view) { state.view = view; render(); window.scrollTo(0, 0); }
+
+function exKey() {
+  const day = state.plan.days[state.view.dayIdx];
+  const e = day.exercises[state.view.exIdx];
+  return { key: logKey(state.plan.label, day, e), e };
+}
+
+const actions = {
+  day: b => { state.dayIndex = +b.dataset.i; render(); },
+  openEx: b => {
+    const dayIdx = Math.min(state.dayIndex, state.plan.days.length - 1);
+    state.view = { type: 'exercise', dayIdx, exIdx: +b.dataset.i };
+    restEnd = null; clearInterval(restTimer);
+    prefill(exKey().key); keepAwake(true); go(state.view);
+  },
+  back: () => { if (state.view?.type === 'exercise') { restEnd = null; clearInterval(restTimer); keepAwake(false); } go(null); },
+  padSel: b => { pad.active = b.dataset.f; pad.fresh = true; updatePad(); },
+  key: b => pressKey(b.dataset.k),
+  finishSet: () => {
+    unlockAudio();
+    const { key, e } = exKey();
+    const list = state.logs[key] = state.logs[key] || [];
+    list.push({ weight: pad.weight.trim(), reps: pad.reps.trim(), date: new Date().toISOString(), group: e.group || '' });
+    saveLogs();
+    if (navigator.vibrate) navigator.vibrate(30);
+    if (list.length < e.sets) startRest();
+    pad.active = 'weight'; pad.fresh = true;
+    render();
+  },
+  skipRest: () => endRest(false),
+  redo: () => { const { key } = exKey(); delete state.logs[key]; saveLogs(); prefill(key); render(); },
+  undo: () => {
+    const { key } = exKey(); restEnd = null; clearInterval(restTimer);
+    if (state.logs[key]) { state.logs[key].pop(); if (!state.logs[key].length) delete state.logs[key]; saveLogs(); }
+    prefill(key); render();
+  },
+  editSet: b => editSetSheet(+b.dataset.i),
+  cancelEdit: () => { closeSheet(); prefill(exKey().key); render(); },
+  saveEdit: () => {
+    const { key } = exKey(); const s = state.logs[key][state.editing];
+    s.weight = pad.weight.trim(); s.reps = pad.reps.trim(); saveLogs();
+    closeSheet(); prefill(key); render();
+  },
+  resetDay: () => {
+    const day = currentDay(); if (!day) return;
+    if (!confirm(`Erase all logged sets for ${day.short}?`)) return;
+    for (const e of day.exercises) delete state.logs[logKey(state.plan.label, day, e)];
+    saveLogs(); render();
+  },
+  export: () => copyText(exportText(), `Copied your sets for ${state.plan.label}. Paste them to Claude.`),
+  reload: () => refreshPlan(),
+  settings: () => settingsSheet(),
+  closeSheet: () => closeSheet(),
+  pasteLink: async () => {
+    try { document.getElementById('linkBox').value = (await navigator.clipboard.readText()).trim(); }
+    catch { toast('Press and hold in the box and tap Paste instead.'); }
+  },
+  saveLink: () => {
+    state.planLink = document.getElementById('linkBox').value.trim();
+    store.set('planLink', state.planLink); closeSheet(); refreshPlan();
+  },
+  backup: () => doBackup(),
+  restore: () => document.getElementById('restoreFile').click(),
+  lookup: () => go({ type: 'lookup' }),
+  applog: () => go({ type: 'applog' }),
+  openGroup: b => go({ type: 'group', i: +b.dataset.i })
+};
+
+document.addEventListener('click', ev => {
+  const tab = ev.target.closest('#tabs button');
+  if (tab) {
+    if (state.view?.type === 'exercise') { restEnd = null; clearInterval(restTimer); keepAwake(false); }
+    state.tab = tab.dataset.tab; state.view = null; render(); window.scrollTo(0, 0); return;
+  }
+  if (ev.target.id === 'sheet') { if (state.editing != null && state.view?.type === 'exercise') actions.cancelEdit(); else closeSheet(); return; }
+  const b = ev.target.closest('[data-act]');
+  if (b && actions[b.dataset.act]) actions[b.dataset.act](b);
+});
+
+document.addEventListener('input', ev => {
+  if (ev.target.id === 'libSearch') { state.libSearch = ev.target.value; document.getElementById('libResults').innerHTML = libraryResults(); }
+  if (ev.target.id === 'lookSearch') { state.lookSearch = ev.target.value; document.getElementById('lookResults').innerHTML = lookupResults(); }
+});
+
+document.getElementById('restoreFile').addEventListener('change', ev => {
+  const f = ev.target.files[0]; if (f) doRestore(f); ev.target.value = '';
+});
+
+// Typing numbers on a hardware keyboard (like the Magic Keyboard on iPad) also works on the set screen
+document.addEventListener('keydown', ev => {
+  if (state.tab !== 'workout' || !document.querySelector('.pad') || ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA') return;
+  if (/^[0-9.]$/.test(ev.key)) { pressKey(ev.key); ev.preventDefault(); }
+  else if (ev.key === 'Backspace') { pressKey('⌫'); ev.preventDefault(); }
+  else if (ev.key === 'Tab') { pad.active = pad.active === 'weight' ? 'reps' : 'weight'; pad.fresh = true; updatePad(); ev.preventDefault(); }
+  else if (ev.key === 'Enter' && document.getElementById('sheet').classList.contains('hidden') && document.querySelector('[data-act="finishSet"]')) { actions.finishSet(); ev.preventDefault(); }
+});
+
+// ---------- Start ----------
+
+loadSavedPlan();
+render();
+refreshPlan();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
