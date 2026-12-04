@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '4';
+const APP_VERSION = '5';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -377,25 +377,40 @@ function historyStats() {
 
 // ---------- Rest timer, sound and screen awake ----------
 
-let restEnd = null, restTimer = null, audioCtx = null, wakeLock = null;
+let restEnd = null, restTimer = null, audioCtx = null, wakeLock = null, lastTick = 0;
 
 function unlockAudio() {
   try {
+    // Short sounds that play over your music instead of stopping it
+    if (navigator.audioSession) navigator.audioSession.type = 'transient';
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (audioCtx.state !== 'running') audioCtx.resume();
+    // iOS only allows sound after one has played during a tap, so play a silent one now
+    const b = audioCtx.createBuffer(1, 1, 22050), src = audioCtx.createBufferSource();
+    src.buffer = b; src.connect(audioCtx.destination); src.start(0);
   } catch { }
 }
+function tone(freq, start, length, volume) {
+  const t = audioCtx.currentTime + start;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = 'triangle'; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(volume, t + 0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + length);
+  o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + length + 0.05);
+}
+// A short tick for 3, 2, 1
+function tick() {
+  if (!audioCtx || !store.get('sound', true)) return;
+  if (audioCtx.state !== 'running') audioCtx.resume();
+  tone(880, 0, 0.12, 0.6);
+}
+// The rest is over chime
 function beep() {
-  if (!audioCtx) return;
-  const t = audioCtx.currentTime;
-  [0, 0.22, 0.44].forEach((d, i) => {
-    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-    o.frequency.value = i === 2 ? 1320 : 880; o.type = 'sine';
-    g.gain.setValueAtTime(0.0001, t + d); g.gain.exponentialRampToValueAtTime(0.5, t + d + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.18);
-    o.connect(g).connect(audioCtx.destination); o.start(t + d); o.stop(t + d + 0.2);
-  });
   if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  if (!audioCtx || !store.get('sound', true)) return;
+  if (audioCtx.state !== 'running') audioCtx.resume();
+  [[784, 0], [988, 0.18], [1319, 0.36], [1319, 0.7]].forEach(([f, d]) => tone(f, d, 0.32, 0.9));
 }
 async function keepAwake(on) {
   try {
@@ -410,7 +425,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function startRest() {
-  restEnd = Date.now() + REST_SECONDS * 1000;
+  restEnd = Date.now() + REST_SECONDS * 1000; lastTick = 0;
   clearInterval(restTimer);
   restTimer = setInterval(tickRest, 250);
 }
@@ -418,6 +433,7 @@ function tickRest() {
   if (!restEnd) return;
   const left = Math.ceil((restEnd - Date.now()) / 1000);
   if (left <= 0) { endRest(true); return; }
+  if (left <= 3 && left !== lastTick) { lastTick = left; tick(); }
   const n = document.getElementById('restNum'), m = document.getElementById('restMeter');
   if (n) n.textContent = left;
   if (m) m.style.width = (left / REST_SECONDS * 100) + '%';
@@ -669,6 +685,10 @@ function settingsSheet() {
       <button class="row btnrow" data-act="saveSync"><b>Save Sheet Link</b></button>
       <button class="row btnrow" data-act="sendWeek">Send This Week Now</button></div>
     <p class="foot syncline">${esc(syncLine())}</p>
+    <div class="sec">Rest timer</div><div class="group">
+      <button class="row btnrow" data-act="toggleSound" id="soundRow">${store.get('sound', true) ? 'Timer Sound: On (tap to turn off)' : 'Timer Sound: Off (tap to turn on)'}</button>
+      <button class="row btnrow" data-act="testSound">Play Test Sound</button></div>
+    <p class="foot">Plays a tick at 3, 2, 1 and a chime when rest ends. Flip off the silent switch and turn up the volume. Your music keeps playing.</p>
     <div class="sec">Current Week sheet link</div>
     <textarea class="linkbox" id="linkBox" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.planLink)}</textarea>
     <div class="group" style="margin-top:8px">
@@ -722,7 +742,7 @@ const actions = {
     const dayIdx = Math.min(state.dayIndex, state.plan.days.length - 1);
     state.view = { type: 'exercise', dayIdx, exIdx: +b.dataset.i };
     restEnd = null; clearInterval(restTimer);
-    prefill(exKey().key); keepAwake(true); go(state.view);
+    unlockAudio(); prefill(exKey().key); keepAwake(true); go(state.view);
   },
   back: () => { if (state.view?.type === 'exercise') { restEnd = null; clearInterval(restTimer); keepAwake(false); } go(null); },
   padSel: b => { pad.active = b.dataset.f; pad.fresh = true; updatePad(); },
@@ -775,6 +795,12 @@ const actions = {
   },
   backup: () => doBackup(),
   checkUpdate: () => checkForUpdate(true),
+  toggleSound: b => {
+    const on = !store.get('sound', true); store.set('sound', on);
+    b.textContent = on ? 'Timer Sound: On (tap to turn off)' : 'Timer Sound: Off (tap to turn on)';
+    if (on) { unlockAudio(); beep(); }
+  },
+  testSound: () => { unlockAudio(); if (!store.get('sound', true)) { toast('Timer sound is off'); return; } beep(); },
   pasteSync: async () => {
     try { document.getElementById('syncBox').value = (await navigator.clipboard.readText()).trim(); }
     catch { toast('Press and hold in the box and tap Paste instead.'); }
