@@ -1,6 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
+const APP_VERSION = '3';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -680,7 +681,10 @@ function settingsSheet() {
     <div class="sec">Backup</div><div class="group">
       <button class="row btnrow" data-act="backup">Back Up to a File</button>
       <button class="row btnrow" data-act="restore">Restore from File</button></div>
-    <p class="foot">Your sets and history live only in this app on this phone. Back up now and then, and choose Save to Files. Restore puts a backup (or your history file) back in.</p>`);
+    <p class="foot">Your sets and history live only in this app on this phone. Back up now and then, and choose Save to Files. Restore puts a backup (or your history file) back in.</p>
+    <div class="sec">App</div><div class="group">
+      <button class="row btnrow" data-act="checkUpdate">Check for Update</button>
+      <div class="row s">Version ${APP_VERSION}</div></div>`);
 }
 
 function editSetSheet(i) {
@@ -770,6 +774,7 @@ const actions = {
     store.set('planLink', state.planLink); closeSheet(); refreshPlan();
   },
   backup: () => doBackup(),
+  checkUpdate: () => checkForUpdate(true),
   pasteSync: async () => {
     try { document.getElementById('syncBox').value = (await navigator.clipboard.readText()).trim(); }
     catch { toast('Press and hold in the box and tap Paste instead.'); }
@@ -824,4 +829,20 @@ loadSavedPlan();
 render();
 refreshPlan();
 flushSync();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
+
+// Pick up new versions of the app by itself, even if the app stayed open in the background
+async function checkForUpdate(manual) {
+  try {
+    const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+    const { version } = await res.json();
+    if (version === APP_VERSION) { if (manual) toast('You have the newest version'); return; }
+    if (restEnd || state.editing != null && !document.getElementById('sheet').classList.contains('hidden')) return;
+    if (!manual && store.get('reloadedFor', '') === version) return;
+    store.set('reloadedFor', version);
+    if (navigator.serviceWorker) { const r = await navigator.serviceWorker.getRegistration(); if (r) await r.update(); }
+    location.reload();
+  } catch { if (manual) toast('Could not check. Are you online?'); }
+}
+checkForUpdate(false);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(false); });
