@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '5';
+const APP_VERSION = '6';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -483,6 +483,39 @@ function prefill(key) {
   pad.active = 'weight'; pad.fresh = true;
 }
 
+// ---------- How to do each exercise ----------
+
+const HOWTO_RX = (typeof HOWTO_RULES !== 'undefined' ? HOWTO_RULES : []).map(([p, t]) => [new RegExp(p), t]);
+function howtoFor(name) {
+  const n = name.toLowerCase().replace(/⚡/g, '').replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  for (const [rx, t] of HOWTO_RX) {
+    if (!rx.test(n)) continue;
+    if (!t) return null;
+    let key = t;
+    if (t === 'LATERAL') key = n.includes('cable') ? 'Cable Seated Lateral Raise' : 'Side Lateral Raise';
+    if (t === 'LUNGE') key = /reverse|rear|behind/.test(n) ? 'Dumbbell Rear Lunge' : 'Dumbbell Lunges';
+    return HOWTO[key] ? { name: key, ...HOWTO[key] } : null;
+  }
+  return null;
+}
+function howtoHTML(name) {
+  const h = howtoFor(name);
+  const yt = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(name.replace(/⚡/g, '').trim() + ' proper form');
+  let html = `<div class="howto"><div class="h">How to do it</div>`;
+  if (h) {
+    html += `<div class="pics">${h.img.map((src, i) => `<figure><img src="howto/${esc(src)}" alt="" loading="lazy">
+      <figcaption>${h.img.length > 1 ? (i === 0 ? 'Start' : 'Finish') : ''}</figcaption></figure>`).join('')}</div>`;
+    const words = s => s.toLowerCase().replace(/s\b/g, '').split(/[^a-z]+/).filter(Boolean);
+    const mine = words(name);
+    if (!words(h.name).every(w => mine.includes(w))) html += `<div class="s" style="margin:6px 0">Pictures show ${esc(h.name)}, the closest match. Your version may differ a little.</div>`;
+    html += `<details><summary>Show steps</summary><ol>${h.steps.map(t => `<li>${esc(t)}</li>`).join('')}</ol></details>`;
+  } else {
+    html += `<div class="s" style="margin:4px 0 8px">No picture for this one yet.</div>`;
+  }
+  html += `<a class="plain yt" href="${yt}" target="_blank" rel="noopener">▶ Watch How on YouTube</a></div>`;
+  return html;
+}
+
 // ---------- Screens ----------
 
 function currentDay() {
@@ -552,6 +585,7 @@ function exerciseScreen() {
       <button class="undo" data-act="undo">Undo Last Set</button></div>
       <p class="foot syncline" style="text-align:center">${esc(syncLine())}</p>`;
   }
+  html += howtoHTML(e.name);
   return html;
 }
 

@@ -126,3 +126,15 @@ textarea.linkbox { width: 100%; min-height: 90px; background: var(--card); color
 
 body.notabs #tabs { display: none; }
 body.notabs #screen { padding-bottom: calc(24px + var(--safe-b)); }
+
+.howto { background: var(--card); border-radius: 12px; padding: 12px 14px; margin-top: 20px; }
+.howto .h { font-weight: 700; margin-bottom: 8px; }
+.howto .pics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.howto figure { margin: 0; }
+.howto img { width: 100%; border-radius: 8px; display: block; background: #fff; aspect-ratio: 3 / 2; object-fit: cover; }
+.howto figcaption { color: var(--dim); font-size: 12px; text-align: center; margin-top: 3px; }
+.howto details { margin: 8px 0 12px; }
+.howto summary { color: var(--blue); font-size: 16px; padding: 6px 0; cursor: pointer; }
+.howto ol { padding-left: 20px; margin: 6px 0 0; color: #d6d9e3; font-size: 15px; line-height: 1.4; }
+.howto li { margin-bottom: 6px; }
+.howto .yt { text-decoration: none; display: block; text-align: center; }
