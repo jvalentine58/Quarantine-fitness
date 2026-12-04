@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '3';
+const APP_VERSION = '4';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -502,7 +502,7 @@ function workoutScreen() {
   html += `<div class="sec">This week</div><div class="group">
     <button class="row btnrow" data-act="export">⇪ Export Week</button>
     <button class="row btnrow" data-act="reload">↻ Reload Plan</button></div>
-    <p class="foot syncline">${esc(syncLine())}</p>
+    <button class="foot syncline" data-act="settings" style="text-align:left;padding:0">${esc(syncLine())}</button>
     <p class="foot">Export Week copies this week's logged sets as text, in case you ever need to paste them to Claude.</p>`;
   return html;
 }
@@ -662,6 +662,13 @@ function closeSheet() { document.getElementById('sheet').classList.add('hidden')
 
 function settingsSheet() {
   openSheet(`<div class="bar"><span style="width:50px"></span><span class="title">Settings</span><button class="link" data-act="closeSheet">Done</button></div>
+    <div class="sec">Save sets to Google Sheets</div>
+    <textarea class="linkbox" id="syncBox" placeholder="Paste your script web app link here" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.syncUrl)}</textarea>
+    <div class="group" style="margin-top:8px">
+      <button class="row btnrow" data-act="pasteSync">Paste from Clipboard</button>
+      <button class="row btnrow" data-act="saveSync"><b>Save Sheet Link</b></button>
+      <button class="row btnrow" data-act="sendWeek">Send This Week Now</button></div>
+    <p class="foot syncline">${esc(syncLine())}</p>
     <div class="sec">Current Week sheet link</div>
     <textarea class="linkbox" id="linkBox" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.planLink)}</textarea>
     <div class="group" style="margin-top:8px">
@@ -671,13 +678,6 @@ function settingsSheet() {
     <div class="sec">Status</div><div class="group">
       <div class="row">${esc(state.status)}</div>
       <div class="row s">Week: ${esc(state.plan.label || 'none')}</div></div>
-    <div class="sec">Save sets to Google Sheets</div>
-    <textarea class="linkbox" id="syncBox" placeholder="Paste your script web app link here" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.syncUrl)}</textarea>
-    <div class="group" style="margin-top:8px">
-      <button class="row btnrow" data-act="pasteSync">Paste from Clipboard</button>
-      <button class="row btnrow" data-act="saveSync"><b>Save Sheet Link</b></button>
-      <button class="row btnrow" data-act="sendWeek">Send This Week Now</button></div>
-    <p class="foot syncline">${esc(syncLine())}</p>
     <div class="sec">Backup</div><div class="group">
       <button class="row btnrow" data-act="backup">Back Up to a File</button>
       <button class="row btnrow" data-act="restore">Restore from File</button></div>

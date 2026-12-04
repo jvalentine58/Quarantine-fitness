@@ -93,9 +93,9 @@ h1 { font-size: 30px; margin: 6px 0 12px; }
 
 /* Sheets (pop ups) */
 #sheet { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 10; display: flex; align-items: flex-end; justify-content: center; }
-#sheet .panel { background: var(--bg); width: 100%; max-width: 700px; max-height: 92vh; overflow: auto; border-radius: 16px 16px 0 0;
+#sheet .panel { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; background: var(--bg); width: 100%; max-width: 700px; max-height: 92vh; overflow: auto; border-radius: 16px 16px 0 0;
   padding: 10px 16px calc(20px + var(--safe-b)); }
-textarea.linkbox { width: 100%; min-height: 90px; background: var(--card); color: var(--text); border: 1px solid #2a2e3e; border-radius: 10px; padding: 10px; font-size: 13px; }
+textarea.linkbox { width: 100%; min-height: 90px; background: var(--card); color: var(--text); border: 1px solid #2a2e3e; border-radius: 10px; padding: 10px; font-size: 16px; }
 
 /* Toast */
 #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(96px + var(--safe-b)); background: #2b3045; color: #fff;
