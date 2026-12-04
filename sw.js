@@ -1,6 +1,6 @@
 // Keeps the app working offline. Always tries the newest files first,
 // so a new version shows up the next time the app is opened with internet.
-const CACHE = 'qf-v1';
+const CACHE = 'qf-v2';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'library.js', 'manifest.webmanifest',
   'apple-touch-icon.png', 'icon-192.png', 'icon-512.png', 'logo.png'];
 

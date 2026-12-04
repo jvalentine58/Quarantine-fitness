@@ -26,6 +26,9 @@ const state = {
   status: 'No plan loaded yet',
   loading: false,
   history: store.get('history', null),   // { weeks: [...], appleHealthMonthly: {...} }
+  syncUrl: store.get('syncUrl', ''),
+  syncQueue: store.get('syncQueue', {}),  // exercises waiting to be saved to the sheet
+  syncStatus: '',
   libSearch: '',
   lookSearch: ''
 };
@@ -179,7 +182,7 @@ async function copyText(text, okMsg) {
 function backupData() {
   return {
     app: 'Quarantine Fitness', backupVersion: 1, saved: new Date().toISOString(),
-    logs: state.logs, planLink: state.planLink, planCSV: store.get('planCSV', ''), history: state.history
+    logs: state.logs, planLink: state.planLink, syncUrl: state.syncUrl, planCSV: store.get('planCSV', ''), history: state.history
   };
 }
 
@@ -208,6 +211,7 @@ function doRestore(file) {
       state.logs = Object.assign({}, state.logs, data.logs || {}); saveLogs();
       if (data.planLink) { state.planLink = data.planLink; store.set('planLink', data.planLink); }
       if (data.planCSV) { store.set('planCSV', data.planCSV); loadSavedPlan(); }
+      if (data.syncUrl) { state.syncUrl = data.syncUrl; store.set('syncUrl', data.syncUrl); }
       if (data.history) { state.history = data.history; store.set('history', data.history); }
       toast('Backup restored');
     } else if (data && Array.isArray(data.weeks)) {
@@ -219,6 +223,77 @@ function doRestore(file) {
   };
   reader.readAsText(file);
 }
+
+// ---------- Saving sets to your Google Sheet ----------
+
+let syncing = false;
+
+function queueSync(key) {
+  if (!state.syncUrl) return;
+  const [week, day, exercise] = key.split('|');
+  const sets = setsFor(key);
+  let group = sets[0]?.group || '';
+  if (!group) {
+    for (const d of state.plan.days) for (const e of d.exercises) if (d.short === day && e.name === exercise) group = e.group;
+  }
+  state.syncQueue[key] = { week, day, exercise, group, sets: sets.map(s => ({ weight: s.weight, reps: s.reps })) };
+  store.set('syncQueue', state.syncQueue);
+  flushSync();
+}
+
+function queueWeek() {
+  const label = state.plan.label;
+  for (const day of state.plan.days) for (const e of day.exercises) {
+    const k = logKey(label, day, e);
+    if (setsFor(k).length) queueSync(k);
+  }
+}
+
+function syncLine() {
+  if (!state.syncUrl) return 'Sheet sync is off. Use Export Week, or set it up in Settings.';
+  const n = Object.keys(state.syncQueue).length;
+  if (syncing) return 'Saving to your sheet…';
+  if (n) return `${n} exercise${n > 1 ? 's' : ''} waiting to save to your sheet. ${state.syncStatus}`;
+  return state.syncStatus || 'Sets save to your sheet automatically.';
+}
+
+function showSyncLine() {
+  document.querySelectorAll('.syncline').forEach(el => { el.textContent = syncLine(); });
+}
+
+async function flushSync() {
+  const keys = Object.keys(state.syncQueue);
+  if (!state.syncUrl || !keys.length || syncing) { showSyncLine(); return; }
+  syncing = true; showSyncLine();
+  const sent = {};
+  keys.forEach(k => { sent[k] = JSON.stringify(state.syncQueue[k]); });
+  try {
+    const res = await fetch(state.syncUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ items: keys.map(k => state.syncQueue[k]) })
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Sheet said no');
+    let missing = 0;
+    keys.forEach((k, i) => {
+      if (JSON.stringify(state.syncQueue[k]) === sent[k]) delete state.syncQueue[k];
+      if (data.results && data.results[i] && !data.results[i].saved) missing++;
+    });
+    store.set('syncQueue', state.syncQueue);
+    const t = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+    state.syncStatus = missing ? `Saved at ${t}, but ${missing} could not find this week's sheet.` : `All sets saved to your sheet at ${t}.`;
+  } catch (err) {
+    state.syncStatus = navigator.onLine === false ? 'No internet. Will retry.' : 'Could not reach your sheet. Will retry.';
+  }
+  syncing = false;
+  showSyncLine();
+  if (Object.keys(state.syncQueue).some(k => sent[k] === undefined || JSON.stringify(state.syncQueue[k]) !== sent[k])) setTimeout(flushSync, 500);
+}
+
+window.addEventListener('online', flushSync);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') flushSync(); });
+setInterval(flushSync, 60000);
 
 // ---------- History numbers ----------
 
@@ -426,7 +501,8 @@ function workoutScreen() {
   html += `<div class="sec">This week</div><div class="group">
     <button class="row btnrow" data-act="export">⇪ Export Week</button>
     <button class="row btnrow" data-act="reload">↻ Reload Plan</button></div>
-    <p class="foot">Export Week copies this week's logged sets. Paste them to Claude and they go into your workout sheet.</p>`;
+    <p class="foot syncline">${esc(syncLine())}</p>
+    <p class="foot">Export Week copies this week's logged sets as text, in case you ever need to paste them to Claude.</p>`;
   return html;
 }
 
@@ -456,7 +532,8 @@ function exerciseScreen() {
     html += `<div class="loglist"><div class="h">Logged (tap a set to change it)</div>
       ${logged.map((s, i) => `<button class="logrow" data-act="editSet" data-i="${i}"><span class="n">Set ${i + 1}</span>
       <span>${summary(s)}<span class="pen">✎</span></span></button>`).join('')}
-      <button class="undo" data-act="undo">Undo Last Set</button></div>`;
+      <button class="undo" data-act="undo">Undo Last Set</button></div>
+      <p class="foot syncline" style="text-align:center">${esc(syncLine())}</p>`;
   }
   return html;
 }
@@ -593,6 +670,13 @@ function settingsSheet() {
     <div class="sec">Status</div><div class="group">
       <div class="row">${esc(state.status)}</div>
       <div class="row s">Week: ${esc(state.plan.label || 'none')}</div></div>
+    <div class="sec">Save sets to Google Sheets</div>
+    <textarea class="linkbox" id="syncBox" placeholder="Paste your script web app link here" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.syncUrl)}</textarea>
+    <div class="group" style="margin-top:8px">
+      <button class="row btnrow" data-act="pasteSync">Paste from Clipboard</button>
+      <button class="row btnrow" data-act="saveSync"><b>Save Sheet Link</b></button>
+      <button class="row btnrow" data-act="sendWeek">Send This Week Now</button></div>
+    <p class="foot syncline">${esc(syncLine())}</p>
     <div class="sec">Backup</div><div class="group">
       <button class="row btnrow" data-act="backup">Back Up to a File</button>
       <button class="row btnrow" data-act="restore">Restore from File</button></div>
@@ -644,30 +728,33 @@ const actions = {
     const { key, e } = exKey();
     const list = state.logs[key] = state.logs[key] || [];
     list.push({ weight: pad.weight.trim(), reps: pad.reps.trim(), date: new Date().toISOString(), group: e.group || '' });
-    saveLogs();
+    saveLogs(); queueSync(key);
     if (navigator.vibrate) navigator.vibrate(30);
     if (list.length < e.sets) startRest();
     pad.active = 'weight'; pad.fresh = true;
     render();
   },
   skipRest: () => endRest(false),
-  redo: () => { const { key } = exKey(); delete state.logs[key]; saveLogs(); prefill(key); render(); },
+  redo: () => { const { key } = exKey(); delete state.logs[key]; saveLogs(); queueSync(key); prefill(key); render(); },
   undo: () => {
     const { key } = exKey(); restEnd = null; clearInterval(restTimer);
-    if (state.logs[key]) { state.logs[key].pop(); if (!state.logs[key].length) delete state.logs[key]; saveLogs(); }
+    if (state.logs[key]) { state.logs[key].pop(); if (!state.logs[key].length) delete state.logs[key]; saveLogs(); queueSync(key); }
     prefill(key); render();
   },
   editSet: b => editSetSheet(+b.dataset.i),
   cancelEdit: () => { closeSheet(); prefill(exKey().key); render(); },
   saveEdit: () => {
     const { key } = exKey(); const s = state.logs[key][state.editing];
-    s.weight = pad.weight.trim(); s.reps = pad.reps.trim(); saveLogs();
+    s.weight = pad.weight.trim(); s.reps = pad.reps.trim(); saveLogs(); queueSync(key);
     closeSheet(); prefill(key); render();
   },
   resetDay: () => {
     const day = currentDay(); if (!day) return;
     if (!confirm(`Erase all logged sets for ${day.short}?`)) return;
-    for (const e of day.exercises) delete state.logs[logKey(state.plan.label, day, e)];
+    for (const e of day.exercises) {
+      const k = logKey(state.plan.label, day, e);
+      if (state.logs[k]) { delete state.logs[k]; queueSync(k); }
+    }
     saveLogs(); render();
   },
   export: () => copyText(exportText(), `Copied your sets for ${state.plan.label}. Paste them to Claude.`),
@@ -683,6 +770,19 @@ const actions = {
     store.set('planLink', state.planLink); closeSheet(); refreshPlan();
   },
   backup: () => doBackup(),
+  pasteSync: async () => {
+    try { document.getElementById('syncBox').value = (await navigator.clipboard.readText()).trim(); }
+    catch { toast('Press and hold in the box and tap Paste instead.'); }
+  },
+  saveSync: () => {
+    state.syncUrl = document.getElementById('syncBox').value.trim();
+    store.set('syncUrl', state.syncUrl);
+    state.syncStatus = '';
+    if (state.syncUrl) { queueWeek(); toast('Sheet link saved. Sending this week now.'); }
+    else toast('Sheet sync turned off');
+    showSyncLine();
+  },
+  sendWeek: () => { if (!state.syncUrl) { toast('Paste your sheet link first.'); return; } queueWeek(); toast('Sending this week to your sheet'); },
   restore: () => document.getElementById('restoreFile').click(),
   lookup: () => go({ type: 'lookup' }),
   applog: () => go({ type: 'applog' }),
@@ -723,4 +823,5 @@ document.addEventListener('keydown', ev => {
 loadSavedPlan();
 render();
 refreshPlan();
+flushSync();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
