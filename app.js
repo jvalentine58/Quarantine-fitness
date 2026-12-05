@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '7';
+const APP_VERSION = '8';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -132,18 +132,32 @@ function loadSavedPlan() {
   if (p) { state.plan = p; state.status = 'Showing the last plan you loaded'; }
 }
 
+// Gets the plan text. With sheet sync set up, the Google script finds the newest Workout Plan sheet itself.
+// Otherwise (or if that fails) it uses the published Current Week sheet.
+async function fetchPlanText() {
+  if (state.syncUrl) {
+    try {
+      const res = await fetch(state.syncUrl + (state.syncUrl.includes('?') ? '&' : '?') + 'plan=1', { cache: 'no-store' });
+      const text = await res.text();
+      if (parsePlan(text)) return { text, from: 'your newest Workout Plan sheet' };
+    } catch { }
+  }
+  if (!state.planLink) return null;
+  const res = await fetch(state.planLink, { cache: 'no-store' });
+  return { text: await res.text(), from: 'Current Week' };
+}
+
 async function refreshPlan() {
-  if (!state.planLink) { state.status = 'No plan link yet. Tap Settings to add it.'; render(); return; }
+  if (!state.planLink && !state.syncUrl) { state.status = 'No plan link yet. Tap Settings to add it.'; render(); return; }
   state.loading = true; render();
   try {
-    const res = await fetch(state.planLink, { cache: 'no-store' });
-    const text = await res.text();
-    const p = parsePlan(text);
+    const got = await fetchPlanText();
+    const p = got && parsePlan(got.text);
     if (p) {
       state.plan = p;
-      store.set('planCSV', text);
+      store.set('planCSV', got.text);
       const now = new Date();
-      state.status = 'Updated ' + now.toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+      state.status = 'Updated ' + now.toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' }) + ' from ' + got.from;
     } else {
       state.status = 'The link did not give a workout plan. Check that it ends in output=csv.';
     }
@@ -848,7 +862,7 @@ const actions = {
     state.syncUrl = document.getElementById('syncBox').value.trim();
     store.set('syncUrl', state.syncUrl);
     state.syncStatus = '';
-    if (state.syncUrl) { queueWeek(); toast('Sheet link saved. Sending this week now.'); }
+    if (state.syncUrl) { queueWeek(); refreshPlan(); toast('Sheet link saved. Sending this week now.'); }
     else toast('Sheet sync turned off');
     showSyncLine();
   },
