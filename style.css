@@ -120,6 +120,7 @@ textarea.linkbox { width: 100%; min-height: 90px; background: var(--card); color
 .vbar .ml { font-size: 10px; color: var(--dim); margin-top: 4px; }
 .pounds { background: linear-gradient(0deg, #8c45f2, #f24099); }
 .cals { background: linear-gradient(0deg, #008cb3, #40e6bf); }
+.perday { background: linear-gradient(0deg, #5b2bd6, #2fd3e0); }
 .search { width: 100%; padding: 11px 14px; border-radius: 10px; border: 0; background: var(--card); color: var(--text); font-size: 17px; margin-bottom: 12px; outline: none; }
 .empty-note { color: var(--dim); padding: 14px 4px; }
 .gicon { width: 36px; height: 36px; border-radius: 9px; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 800; color: #fff; flex: none; }

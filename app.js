@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '6';
+const APP_VERSION = '7';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -369,7 +369,11 @@ function historyStats() {
   const months = [];
   for (let m = 1; m <= Math.min(lastMonth, 12); m++) {
     const hm = health.find(x => x.month === m);
-    months.push({ m, label: MONTHS[m - 1] + (m === 12 && hm && hm.totalKcal < 40000 ? '*' : ''), weight: month[m] || 0, cals: hm ? hm.totalKcal : 0 });
+    // Days the Apple Health numbers cover: a whole month, except a month still in progress (Dec 2026 data is Dec 1 to 4)
+    const partial = m === 12 && hm && hm.totalKcal < 40000;
+    const days = hm && hm.days ? hm.days : partial ? 4 : new Date(2026, m, 0).getDate();
+    months.push({ m, label: MONTHS[m - 1] + (partial ? '*' : ''), weight: month[m] || 0, cals: hm ? hm.totalKcal : 0,
+      perDay: hm ? Math.round(hm.totalKcal / days) : 0 });
   }
   const yCal = health.reduce((a, x) => a + (x.totalKcal || 0), 0);
   return { groups, months, yW, yR, yWk, yCal };
@@ -615,15 +619,16 @@ function historyScreen() {
     <div class="chart"><div class="ct">Reps</div>${hbars('reps') || '<div class="empty-note">No data yet</div>'}</div>
     <p class="foot">From your logged sets, Jun 8 onward, plus sets logged in this app. May 18 to Jun 7 only has weekly totals, so it is in the year totals but not here.</p>`;
 
-  const vbars = (key, cls, emptyText) => {
+  const vbars = (key, cls, emptyText, fmt = compact) => {
     const max = Math.max(1, ...st.months.map(m => m[key]));
-    return `<div class="vbars">${st.months.map(m => `<div class="vbar"><span class="amt">${m[key] > 0 ? compact(m[key]) : emptyText}</span>
+    return `<div class="vbars">${st.months.map(m => `<div class="vbar"><span class="amt">${m[key] > 0 ? fmt(m[key]) : emptyText}</span>
       <span class="fill ${cls}" style="height:${m[key] / max * 82}%"></span><span class="ml">${m.label}</span></div>`).join('')}</div>`;
   };
   html += `<div class="sec">By month</div>
     <div class="chart"><div class="ct">Pounds lifted</div>${vbars('weight', 'pounds', 'none')}</div>
     <div class="chart"><div class="ct">Calories burned</div>${vbars('cals', 'cals', '')}</div>
-    <p class="foot">Calories are total (active plus resting) from Apple Health. *Dec is Dec 1 to 4 only. Pounds lifted come from your workout sheets, which start May 18, so Jan to Apr show none.</p>`;
+    <div class="chart"><div class="ct">Calories burned per day (average)</div>${vbars('perDay', 'perday', '', v => String(v))}</div>
+    <p class="foot">Calories are total (active plus resting) from Apple Health. Per day is the month total divided by the days in that month. *Dec is Dec 1 to 4 only, so its per day number is already a fair comparison. Pounds lifted come from your workout sheets, which start May 18, so Jan to Apr show none.</p>`;
 
   html += `<div class="sec">Look up</div><div class="group">
     <button class="row" data-act="lookup"><div class="grow">Find an exercise you did</div><span class="chev">›</span></button>
