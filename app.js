@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '8';
+const APP_VERSION = '9';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -430,7 +430,10 @@ function beep() {
   if (audioCtx.state !== 'running') audioCtx.resume();
   [[784, 0], [988, 0.18], [1319, 0.36], [1319, 0.7]].forEach(([f, d]) => tone(f, d, 0.32, 0.9));
 }
+// Screen stays on while the app is open (Settings), or at least during an exercise
+const awakeSetting = () => store.get('awake', true);
 async function keepAwake(on) {
+  on = on || awakeSetting();
   try {
     if (on && 'wakeLock' in navigator && !wakeLock) {
       wakeLock = await navigator.wakeLock.request('screen');
@@ -439,7 +442,7 @@ async function keepAwake(on) {
   } catch { }
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.view?.type === 'exercise') keepAwake(true);
+  if (document.visibilityState === 'visible') keepAwake(state.view?.type === 'exercise');
 });
 
 function startRest() {
@@ -738,6 +741,9 @@ function settingsSheet() {
       <button class="row btnrow" data-act="saveSync"><b>Save Sheet Link</b></button>
       <button class="row btnrow" data-act="sendWeek">Send This Week Now</button></div>
     <p class="foot syncline">${esc(syncLine())}</p>
+    <div class="sec">Screen</div><div class="group">
+      <button class="row btnrow" data-act="toggleAwake">${awakeSetting() ? 'Keep Screen On: Always (tap to change)' : 'Keep Screen On: Only during exercises (tap to change)'}</button></div>
+    <p class="foot">${'wakeLock' in navigator ? 'Your phone will not dim or lock while the app is open.' : 'This iPhone does not let web apps keep the screen on. Update to the newest iOS, or set Settings, Display and Brightness, Auto Lock to Never while you train.'}</p>
     <div class="sec">Rest timer</div><div class="group">
       <button class="row btnrow" data-act="toggleSound" id="soundRow">${store.get('sound', true) ? 'Timer Sound: On (tap to turn off)' : 'Timer Sound: Off (tap to turn on)'}</button>
       <button class="row btnrow" data-act="testSound">Play Test Sound</button></div>
@@ -848,6 +854,11 @@ const actions = {
   },
   backup: () => doBackup(),
   checkUpdate: () => checkForUpdate(true),
+  toggleAwake: b => {
+    const on = !awakeSetting(); store.set('awake', on);
+    b.textContent = on ? 'Keep Screen On: Always (tap to change)' : 'Keep Screen On: Only during exercises (tap to change)';
+    keepAwake(state.view?.type === 'exercise');
+  },
   toggleSound: b => {
     const on = !store.get('sound', true); store.set('sound', on);
     b.textContent = on ? 'Timer Sound: On (tap to turn off)' : 'Timer Sound: Off (tap to turn on)';
@@ -906,6 +917,9 @@ document.addEventListener('keydown', ev => {
 
 loadSavedPlan();
 render();
+keepAwake(false);
+// Safari may only allow keeping the screen on after a tap, so try again on the first tap
+document.addEventListener('click', () => { if (!wakeLock) keepAwake(state.view?.type === 'exercise'); });
 refreshPlan();
 flushSync();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
