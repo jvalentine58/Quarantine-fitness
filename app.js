@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '9';
+const APP_VERSION = '10';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -396,6 +396,7 @@ function historyStats() {
 // ---------- Rest timer, sound and screen awake ----------
 
 let restEnd = null, restTimer = null, audioCtx = null, wakeLock = null, lastTick = 0;
+let restSounds = [], out = null;
 
 function unlockAudio() {
   try {
@@ -408,27 +409,61 @@ function unlockAudio() {
     src.buffer = b; src.connect(audioCtx.destination); src.start(0);
   } catch { }
 }
-function tone(freq, start, length, volume) {
-  const t = audioCtx.currentTime + start;
+// A compressor in front of the speaker lets the sounds be louder without crackling
+function output() {
+  if (!out || out.context !== audioCtx) {
+    const c = audioCtx.createDynamicsCompressor();
+    c.threshold.value = -18; c.knee.value = 6; c.ratio.value = 8; c.attack.value = 0.002; c.release.value = 0.1;
+    const g = audioCtx.createGain(); g.gain.value = 1.8;
+    c.connect(g).connect(audioCtx.destination);
+    out = { context: audioCtx, node: c };
+  }
+  return out.node;
+}
+// Plays a tone at an exact time on the sound clock (seconds from now)
+function tone(freq, start, length, volume, type = 'triangle') {
+  const t = audioCtx.currentTime + Math.max(0, start);
   const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-  o.type = 'triangle'; o.frequency.value = freq;
+  o.type = type; o.frequency.value = freq;
   g.gain.setValueAtTime(0.0001, t);
   g.gain.exponentialRampToValueAtTime(volume, t + 0.02);
   g.gain.exponentialRampToValueAtTime(0.0001, t + length);
-  o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + length + 0.05);
+  o.connect(g).connect(output()); o.start(t); o.stop(t + length + 0.05);
+  return o;
 }
-// A short tick for 3, 2, 1
+const soundReady = () => audioCtx && store.get('sound', true);
+// A short tick for 3, 2, 1 (two layered tones so it cuts through music)
+function tickAt(start) {
+  return [tone(880, start, 0.2, 1), tone(1760, start, 0.2, 0.35, 'square')];
+}
+function chimeAt(start) {
+  return [[784, 0], [988, 0.18], [1319, 0.36], [1319, 0.7]].map(([f, d]) => tone(f, start + d, 0.32, 0.9));
+}
 function tick() {
-  if (!audioCtx || !store.get('sound', true)) return;
+  if (!soundReady()) return;
   if (audioCtx.state !== 'running') audioCtx.resume();
-  tone(880, 0, 0.12, 0.6);
+  tickAt(0);
 }
 // The rest is over chime
 function beep() {
   if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-  if (!audioCtx || !store.get('sound', true)) return;
+  if (!soundReady()) return;
   if (audioCtx.state !== 'running') audioCtx.resume();
-  [[784, 0], [988, 0.18], [1319, 0.36], [1319, 0.7]].forEach(([f, d]) => tone(f, d, 0.32, 0.9));
+  chimeAt(0);
+}
+// Book the 3, 2, 1 ticks and the chime on the sound clock right when rest starts (during your tap),
+// so they play on time even if iPhone slows down the app's timers
+function scheduleRestSounds() {
+  cancelRestSounds();
+  if (!soundReady()) return;
+  try {
+    for (let s = 3; s >= 1; s--) restSounds.push(...tickAt(REST_SECONDS - s));
+    restSounds.push(...chimeAt(REST_SECONDS));
+  } catch { restSounds = []; }
+}
+function cancelRestSounds() {
+  restSounds.forEach(o => { try { o.stop(); o.disconnect(); } catch { } });
+  restSounds = [];
 }
 // Screen stays on while the app is open (Settings), or at least during an exercise
 const awakeSetting = () => store.get('awake', true);
@@ -448,20 +483,33 @@ document.addEventListener('visibilitychange', () => {
 function startRest() {
   restEnd = Date.now() + REST_SECONDS * 1000; lastTick = 0;
   clearInterval(restTimer);
+  scheduleRestSounds();
   restTimer = setInterval(tickRest, 250);
+}
+// Stops the rest timer and any sounds still booked for it
+function stopRest() {
+  restEnd = null; clearInterval(restTimer); cancelRestSounds();
 }
 function tickRest() {
   if (!restEnd) return;
   const left = Math.ceil((restEnd - Date.now()) / 1000);
+  // If iPhone paused the sound, wake it back up so the booked sounds still play
+  if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();
   if (left <= 0) { endRest(true); return; }
-  if (left <= 3 && left !== lastTick) { lastTick = left; tick(); }
+  // Backup: only tick here if the sounds could not be booked ahead
+  if (left <= 3 && left !== lastTick) { lastTick = left; if (!restSounds.length) tick(); }
   const n = document.getElementById('restNum'), m = document.getElementById('restMeter');
   if (n) n.textContent = left;
   if (m) m.style.width = (left / REST_SECONDS * 100) + '%';
 }
 function endRest(alert) {
+  const booked = restSounds.length > 0;
   restEnd = null; clearInterval(restTimer);
-  if (alert) beep();
+  if (alert) {
+    // The chime is already booked; only vibrate, or play it now if it was not booked
+    if (booked) { if (navigator.vibrate) navigator.vibrate([200, 100, 200]); restSounds = []; }
+    else beep();
+  } else cancelRestSounds();
   if (state.view?.type === 'exercise') render();
 }
 
@@ -800,10 +848,10 @@ const actions = {
   openEx: b => {
     const dayIdx = Math.min(state.dayIndex, state.plan.days.length - 1);
     state.view = { type: 'exercise', dayIdx, exIdx: +b.dataset.i };
-    restEnd = null; clearInterval(restTimer);
+    stopRest();
     unlockAudio(); prefill(exKey().key); keepAwake(true); go(state.view);
   },
-  back: () => { if (state.view?.type === 'exercise') { restEnd = null; clearInterval(restTimer); keepAwake(false); } go(null); },
+  back: () => { if (state.view?.type === 'exercise') { stopRest(); keepAwake(false); } go(null); },
   padSel: b => { pad.active = b.dataset.f; pad.fresh = true; updatePad(); },
   key: b => pressKey(b.dataset.k),
   finishSet: () => {
@@ -820,7 +868,7 @@ const actions = {
   skipRest: () => endRest(false),
   redo: () => { const { key } = exKey(); delete state.logs[key]; saveLogs(); queueSync(key); prefill(key); render(); },
   undo: () => {
-    const { key } = exKey(); restEnd = null; clearInterval(restTimer);
+    const { key } = exKey(); stopRest();
     if (state.logs[key]) { state.logs[key].pop(); if (!state.logs[key].length) delete state.logs[key]; saveLogs(); queueSync(key); }
     prefill(key); render();
   },
@@ -887,7 +935,7 @@ const actions = {
 document.addEventListener('click', ev => {
   const tab = ev.target.closest('#tabs button');
   if (tab) {
-    if (state.view?.type === 'exercise') { restEnd = null; clearInterval(restTimer); keepAwake(false); }
+    if (state.view?.type === 'exercise') { stopRest(); keepAwake(false); }
     state.tab = tab.dataset.tab; state.view = null; render(); window.scrollTo(0, 0); return;
   }
   if (ev.target.id === 'sheet') { if (state.editing != null && state.view?.type === 'exercise') actions.cancelEdit(); else closeSheet(); return; }
