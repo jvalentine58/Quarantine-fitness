@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '10';
+const APP_VERSION = '11';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -396,13 +396,29 @@ function historyStats() {
 // ---------- Rest timer, sound and screen awake ----------
 
 let restEnd = null, restTimer = null, audioCtx = null, wakeLock = null, lastTick = 0;
-let restSounds = [], out = null;
+let restSounds = [], out = null, audioBorn = 0;
 
+// A short note of what the sound did on each set, so a silent set can be traced (Settings shows it)
+function soundNote(text) {
+  try {
+    const log = store.get('soundLog', []);
+    const now = new Date();
+    log.push(now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) + ' ' + text);
+    store.set('soundLog', log.slice(-40));
+  } catch { }
+}
 function unlockAudio() {
   try {
     // Short sounds that play over your music instead of stopping it
     if (navigator.audioSession) navigator.audioSession.type = 'transient';
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    // iPhone can pause the sound for good (screen lock, a call, Siri, another app). A paused
+    // one often never comes back, so during a tap start a fresh one instead
+    if (audioCtx && audioCtx.state !== 'running' && Date.now() - audioBorn > 1500) {
+      soundNote('sound was ' + audioCtx.state + ', restarted it');
+      const old = audioCtx; audioCtx = null; out = null; restSounds = [];
+      try { old.close(); } catch { }
+    }
+    if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); audioBorn = Date.now(); }
     if (audioCtx.state !== 'running') audioCtx.resume();
     // iOS only allows sound after one has played during a tap, so play a silent one now
     const b = audioCtx.createBuffer(1, 1, 22050), src = audioCtx.createBufferSource();
@@ -455,10 +471,11 @@ function beep() {
 // so they play on time even if iPhone slows down the app's timers
 function scheduleRestSounds() {
   cancelRestSounds();
-  if (!soundReady()) return;
+  if (!soundReady() || !restEnd) return;
   try {
-    for (let s = 3; s >= 1; s--) restSounds.push(...tickAt(REST_SECONDS - s));
-    restSounds.push(...chimeAt(REST_SECONDS));
+    const left = (restEnd - Date.now()) / 1000;
+    for (let s = 3; s >= 1; s--) if (left - s > 0.1) restSounds.push(...tickAt(left - s));
+    restSounds.push(...chimeAt(Math.max(0, left)));
   } catch { restSounds = []; }
 }
 function cancelRestSounds() {
@@ -484,6 +501,7 @@ function startRest() {
   restEnd = Date.now() + REST_SECONDS * 1000; lastTick = 0;
   clearInterval(restTimer);
   scheduleRestSounds();
+  soundNote('rest started, sound ' + (audioCtx ? audioCtx.state : 'not set up') + (store.get('sound', true) ? '' : ' (turned off)'));
   restTimer = setInterval(tickRest, 250);
 }
 // Stops the rest timer and any sounds still booked for it
@@ -495,7 +513,7 @@ function tickRest() {
   const left = Math.ceil((restEnd - Date.now()) / 1000);
   // If iPhone paused the sound, wake it back up so the booked sounds still play
   if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();
-  if (left <= 0) { endRest(true); return; }
+  if (left <= 0) { if (audioCtx && audioCtx.state !== 'running') soundNote('rest ended but sound was ' + audioCtx.state); endRest(true); return; }
   // Backup: only tick here if the sounds could not be booked ahead
   if (left <= 3 && left !== lastTick) { lastTick = left; if (!restSounds.length) tick(); }
   const n = document.getElementById('restNum'), m = document.getElementById('restMeter');
@@ -512,6 +530,13 @@ function endRest(alert) {
   } else cancelRestSounds();
   if (state.view?.type === 'exercise') render();
 }
+
+// Any tap during a rest brings a paused sound back and books the remaining ticks again
+document.addEventListener('touchend', () => {
+  if (!audioCtx || audioCtx.state === 'running' || !store.get('sound', true)) return;
+  unlockAudio();
+  if (restEnd) scheduleRestSounds();
+}, { passive: true });
 
 // ---------- Number pad ----------
 
@@ -796,6 +821,7 @@ function settingsSheet() {
       <button class="row btnrow" data-act="toggleSound" id="soundRow">${store.get('sound', true) ? 'Timer Sound: On (tap to turn off)' : 'Timer Sound: Off (tap to turn on)'}</button>
       <button class="row btnrow" data-act="testSound">Play Test Sound</button></div>
     <p class="foot">Plays a tick at 3, 2, 1 and a chime when rest ends. Flip off the silent switch and turn up the volume. Your music keeps playing.</p>
+    <p class="foot">Sound check (newest last): ${esc(store.get('soundLog', []).slice(-8).join(' · ') || 'nothing yet')}</p>
     <div class="sec">Current Week sheet link</div>
     <textarea class="linkbox" id="linkBox" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.planLink)}</textarea>
     <div class="group" style="margin-top:8px">
