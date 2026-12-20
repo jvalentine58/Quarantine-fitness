@@ -1,7 +1,7 @@
 // Quarantine Fitness web app
 // Everything is saved on this phone (localStorage). Use Backup to keep a copy.
 
-const APP_VERSION = '11';
+const APP_VERSION = '12';
 const REST_SECONDS = 45;
 const DEFAULT_PLAN_LINK = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR17UjYsIaeivysqA9iMdfENmISQGH_9IDL5ObyfHCf8Tc4DbV_F33Mdicl8cbQ1UH-nYLkZqDBZBZs/pub?output=csv';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -395,93 +395,74 @@ function historyStats() {
 
 // ---------- Rest timer, sound and screen awake ----------
 
-let restEnd = null, restTimer = null, audioCtx = null, wakeLock = null, lastTick = 0;
-let restSounds = [], out = null, audioBorn = 0;
+let restEnd = null, restTimer = null, wakeLock = null;
 
 // A short note of what the sound did on each set, so a silent set can be traced (Settings shows it)
 function soundNote(text) {
   try {
     const log = store.get('soundLog', []);
     const now = new Date();
-    log.push(now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) + ' ' + text);
-    store.set('soundLog', log.slice(-40));
+    log.push(now.toLocaleDateString([], { weekday: 'short' }) + ' ' +
+      now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) + ' ' + text);
+    store.set('soundLog', log.slice(-60));
   } catch { }
 }
-function unlockAudio() {
-  try {
-    // Short sounds that play over your music instead of stopping it
-    if (navigator.audioSession) navigator.audioSession.type = 'transient';
-    // iPhone can pause the sound for good (screen lock, a call, Siri, another app). A paused
-    // one often never comes back, so during a tap start a fresh one instead
-    if (audioCtx && audioCtx.state !== 'running' && Date.now() - audioBorn > 1500) {
-      soundNote('sound was ' + audioCtx.state + ', restarted it');
-      const old = audioCtx; audioCtx = null; out = null; restSounds = [];
-      try { old.close(); } catch { }
+
+// The timer sounds are made once as small sound files and played like a song, because
+// iPhone web apps play those much more reliably than sounds made live.
+// The rest sound is one 45 second file: quiet, then tick, tick, tick, then the chime.
+const SOUND_RATE = 22050;
+function makeWav(seconds, notes) {
+  const n = Math.round(seconds * SOUND_RATE), data = new Float32Array(n);
+  notes.forEach(({ at, freq, len, vol, square }) => {
+    const s0 = Math.round(at * SOUND_RATE), sl = Math.round(len * SOUND_RATE);
+    for (let i = 0; i < sl && s0 + i < n; i++) {
+      const t = i / SOUND_RATE;
+      const env = Math.min(1, t / 0.01) * Math.exp(-4 * t / len);
+      let w = 2 / Math.PI * Math.asin(Math.sin(2 * Math.PI * freq * t)); // triangle
+      if (square) w = Math.sign(Math.sin(2 * Math.PI * freq * t)) * 0.5;
+      data[s0 + i] += w * env * vol;
     }
-    if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); audioBorn = Date.now(); }
-    if (audioCtx.state !== 'running') audioCtx.resume();
-    // iOS only allows sound after one has played during a tap, so play a silent one now
-    const b = audioCtx.createBuffer(1, 1, 22050), src = audioCtx.createBufferSource();
-    src.buffer = b; src.connect(audioCtx.destination); src.start(0);
-  } catch { }
+  });
+  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, SOUND_RATE, true); v.setUint32(28, SOUND_RATE * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.tanh(data[i] * 1.6) * 32000, true); // loud but no crackle
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
-// A compressor in front of the speaker lets the sounds be louder without crackling
-function output() {
-  if (!out || out.context !== audioCtx) {
-    const c = audioCtx.createDynamicsCompressor();
-    c.threshold.value = -18; c.knee.value = 6; c.ratio.value = 8; c.attack.value = 0.002; c.release.value = 0.1;
-    const g = audioCtx.createGain(); g.gain.value = 1.8;
-    c.connect(g).connect(audioCtx.destination);
-    out = { context: audioCtx, node: c };
-  }
-  return out.node;
-}
-// Plays a tone at an exact time on the sound clock (seconds from now)
-function tone(freq, start, length, volume, type = 'triangle') {
-  const t = audioCtx.currentTime + Math.max(0, start);
-  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-  o.type = type; o.frequency.value = freq;
-  g.gain.setValueAtTime(0.0001, t);
-  g.gain.exponentialRampToValueAtTime(volume, t + 0.02);
-  g.gain.exponentialRampToValueAtTime(0.0001, t + length);
-  o.connect(g).connect(output()); o.start(t); o.stop(t + length + 0.05);
-  return o;
-}
-const soundReady = () => audioCtx && store.get('sound', true);
-// A short tick for 3, 2, 1 (two layered tones so it cuts through music)
-function tickAt(start) {
-  return [tone(880, start, 0.2, 1), tone(1760, start, 0.2, 0.35, 'square')];
-}
-function chimeAt(start) {
-  return [[784, 0], [988, 0.18], [1319, 0.36], [1319, 0.7]].map(([f, d]) => tone(f, start + d, 0.32, 0.9));
-}
-function tick() {
-  if (!soundReady()) return;
-  if (audioCtx.state !== 'running') audioCtx.resume();
-  tickAt(0);
-}
-// The rest is over chime
-function beep() {
-  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-  if (!soundReady()) return;
-  if (audioCtx.state !== 'running') audioCtx.resume();
-  chimeAt(0);
-}
-// Book the 3, 2, 1 ticks and the chime on the sound clock right when rest starts (during your tap),
-// so they play on time even if iPhone slows down the app's timers
-function scheduleRestSounds() {
-  cancelRestSounds();
-  if (!soundReady() || !restEnd) return;
+const tickNotes = at => [{ at, freq: 880, len: 0.22, vol: 1 }, { at, freq: 1760, len: 0.22, vol: 0.4, square: true }];
+const chimeNotes = at => [[784, 0], [988, 0.18], [1319, 0.36], [1319, 0.7]].map(([freq, d]) => ({ at: at + d, freq, len: 0.4, vol: 1 }));
+let restAudio = null, chimeAudio = null;
+function setupAudio() {
   try {
-    const left = (restEnd - Date.now()) / 1000;
-    for (let s = 3; s >= 1; s--) if (left - s > 0.1) restSounds.push(...tickAt(left - s));
-    restSounds.push(...chimeAt(Math.max(0, left)));
-  } catch { restSounds = []; }
+    // Plays over your music instead of stopping it
+    if (navigator.audioSession) navigator.audioSession.type = 'transient';
+    if (restAudio) return;
+    restAudio = new Audio(makeWav(REST_SECONDS + 1.3,
+      [...tickNotes(REST_SECONDS - 3), ...tickNotes(REST_SECONDS - 2), ...tickNotes(REST_SECONDS - 1), ...chimeNotes(REST_SECONDS)]));
+    chimeAudio = new Audio(makeWav(1.3, chimeNotes(0)));
+    [restAudio, chimeAudio].forEach(a => { a.preload = 'auto'; a.setAttribute('playsinline', ''); a.load(); });
+  } catch (e) { soundNote('could not make sounds: ' + (e.name || e)); }
 }
-function cancelRestSounds() {
-  restSounds.forEach(o => { try { o.stop(); o.disconnect(); } catch { } });
-  restSounds = [];
+// Must be called during a tap
+function playSound(a, what, showResult) {
+  if (!store.get('sound', true)) { soundNote(what + ': sound is turned off'); return; }
+  setupAudio();
+  if (!a()) return;
+  try {
+    a().pause(); a().currentTime = 0;
+    const p = a().play();
+    const ok = () => { soundNote(what + ': playing'); if (showResult) toast('Playing test sound'); };
+    const bad = e => { soundNote(what + ': blocked (' + (e && e.name || e) + ')'); if (showResult) toast('iPhone blocked the sound: ' + (e && e.name || e)); };
+    if (p && p.then) p.then(ok, bad); else ok();
+  } catch (e) { soundNote(what + ': failed (' + (e.name || e) + ')'); }
 }
+function stopRestSound() { try { if (restAudio && !restAudio.paused) restAudio.pause(); } catch { } }
+function beep() { playSound(() => chimeAudio, 'test sound', true); }
+
 // Screen stays on while the app is open (Settings), or at least during an exercise
 const awakeSetting = () => store.get('awake', true);
 async function keepAwake(on) {
@@ -497,46 +478,31 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') keepAwake(state.view?.type === 'exercise');
 });
 
+// Called during the Finish Set tap, which lets the 45 second rest sound start right away
 function startRest() {
-  restEnd = Date.now() + REST_SECONDS * 1000; lastTick = 0;
+  restEnd = Date.now() + REST_SECONDS * 1000;
   clearInterval(restTimer);
-  scheduleRestSounds();
-  soundNote('rest started, sound ' + (audioCtx ? audioCtx.state : 'not set up') + (store.get('sound', true) ? '' : ' (turned off)'));
+  playSound(() => restAudio, 'rest');
   restTimer = setInterval(tickRest, 250);
 }
-// Stops the rest timer and any sounds still booked for it
+// Stops the rest timer and its sound
 function stopRest() {
-  restEnd = null; clearInterval(restTimer); cancelRestSounds();
+  restEnd = null; clearInterval(restTimer); stopRestSound();
 }
 function tickRest() {
   if (!restEnd) return;
   const left = Math.ceil((restEnd - Date.now()) / 1000);
-  // If iPhone paused the sound, wake it back up so the booked sounds still play
-  if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();
-  if (left <= 0) { if (audioCtx && audioCtx.state !== 'running') soundNote('rest ended but sound was ' + audioCtx.state); endRest(true); return; }
-  // Backup: only tick here if the sounds could not be booked ahead
-  if (left <= 3 && left !== lastTick) { lastTick = left; if (!restSounds.length) tick(); }
+  if (left <= 0) { endRest(true); return; }
   const n = document.getElementById('restNum'), m = document.getElementById('restMeter');
   if (n) n.textContent = left;
   if (m) m.style.width = (left / REST_SECONDS * 100) + '%';
 }
 function endRest(alert) {
-  const booked = restSounds.length > 0;
   restEnd = null; clearInterval(restTimer);
-  if (alert) {
-    // The chime is already booked; only vibrate, or play it now if it was not booked
-    if (booked) { if (navigator.vibrate) navigator.vibrate([200, 100, 200]); restSounds = []; }
-    else beep();
-  } else cancelRestSounds();
+  // When the rest runs out the chime is already playing at the end of the sound, so leave it
+  if (!alert) stopRestSound();
   if (state.view?.type === 'exercise') render();
 }
-
-// Any tap during a rest brings a paused sound back and books the remaining ticks again
-document.addEventListener('touchend', () => {
-  if (!audioCtx || audioCtx.state === 'running' || !store.get('sound', true)) return;
-  unlockAudio();
-  if (restEnd) scheduleRestSounds();
-}, { passive: true });
 
 // ---------- Number pad ----------
 
@@ -821,7 +787,7 @@ function settingsSheet() {
       <button class="row btnrow" data-act="toggleSound" id="soundRow">${store.get('sound', true) ? 'Timer Sound: On (tap to turn off)' : 'Timer Sound: Off (tap to turn on)'}</button>
       <button class="row btnrow" data-act="testSound">Play Test Sound</button></div>
     <p class="foot">Plays a tick at 3, 2, 1 and a chime when rest ends. Flip off the silent switch and turn up the volume. Your music keeps playing.</p>
-    <p class="foot">Sound check (newest last): ${esc(store.get('soundLog', []).slice(-8).join(' · ') || 'nothing yet')}</p>
+    <p class="foot">Sound check (newest last): ${esc(store.get('soundLog', []).slice(-15).join(' · ') || 'nothing yet')}</p>
     <div class="sec">Current Week sheet link</div>
     <textarea class="linkbox" id="linkBox" autocapitalize="off" autocorrect="off" spellcheck="false">${esc(state.planLink)}</textarea>
     <div class="group" style="margin-top:8px">
@@ -875,13 +841,12 @@ const actions = {
     const dayIdx = Math.min(state.dayIndex, state.plan.days.length - 1);
     state.view = { type: 'exercise', dayIdx, exIdx: +b.dataset.i };
     stopRest();
-    unlockAudio(); prefill(exKey().key); keepAwake(true); go(state.view);
+    setupAudio(); prefill(exKey().key); keepAwake(true); go(state.view);
   },
   back: () => { if (state.view?.type === 'exercise') { stopRest(); keepAwake(false); } go(null); },
   padSel: b => { pad.active = b.dataset.f; pad.fresh = true; updatePad(); },
   key: b => pressKey(b.dataset.k),
   finishSet: () => {
-    unlockAudio();
     const { key, e } = exKey();
     const list = state.logs[key] = state.logs[key] || [];
     list.push({ weight: pad.weight.trim(), reps: pad.reps.trim(), date: new Date().toISOString(), group: e.group || '' });
@@ -936,9 +901,9 @@ const actions = {
   toggleSound: b => {
     const on = !store.get('sound', true); store.set('sound', on);
     b.textContent = on ? 'Timer Sound: On (tap to turn off)' : 'Timer Sound: Off (tap to turn on)';
-    if (on) { unlockAudio(); beep(); }
+    if (on) beep();
   },
-  testSound: () => { unlockAudio(); if (!store.get('sound', true)) { toast('Timer sound is off'); return; } beep(); },
+  testSound: () => { if (!store.get('sound', true)) { toast('Timer sound is off'); return; } beep(); },
   pasteSync: async () => {
     try { document.getElementById('syncBox').value = (await navigator.clipboard.readText()).trim(); }
     catch { toast('Press and hold in the box and tap Paste instead.'); }
